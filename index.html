@@ -1067,12 +1067,12 @@ const database = getDatabase(app);
   const $ = id => document.getElementById(id);
 
   // ========== TOAST NOTIFICATION ==========
-  function showToast(message, type='info') {
+  function showToast(message, type='info', ms=3500) {
     const toast = $('toast');
     toast.textContent = message;
     toast.className = 'toast ' + type;
     setTimeout(() => toast.classList.add('show'), 10);
-    setTimeout(() => toast.classList.remove('show'), 3500);
+    setTimeout(() => toast.classList.remove('show'), ms);
   }
 
   // ========== PINDAH KE APLIKASI ==========
@@ -1080,7 +1080,7 @@ const database = getDatabase(app);
   // origin yang berbeza, aplikasi tidak nampak sesi ini dan akan minta login sekali lagi.
   // Untuk login Google, token dihantar melalui #fragment supaya aplikasi boleh log masuk senyap
   // (lihat app_handoff_snippet.js). Login e-mel memerlukan domain yang sama.
-  async function goToApp(idToken) {
+  async function goToApp(idToken, emailHint) {
     // Domain berbeza & tiada token (cth. klik Dashboard bila sesi sedia ada): minta token Google baharu
     // supaya ForgeLab boleh log masuk senyap. (Popup ini dipanggil terus daripada klik pengguna.)
     let cross = false;
@@ -1089,26 +1089,30 @@ const database = getDatabase(app);
       const u = auth.currentUser;
       const viaGoogle = !!(u && u.providerData && u.providerData.some(p => p.providerId === 'google.com'));
       if (!viaGoogle) {
-        showToast("Email sign-in can't open the dashboard on another domain. Please sign out and use Continue with Google.", "error");
-        return;
+        // Login e-mel: kata laluan tak boleh dibawa ke domain lain. Hantar e-mel sahaja; ForgeLab
+        // akan isi e-mel itu dan minta kata laluan sekali lagi.
+        emailHint = (u && u.email) || '';
+      } else {
+        try {
+          const provider = new GoogleAuthProvider();
+          provider.setCustomParameters({ prompt: 'select_account' });
+          const result = await signInWithPopup(auth, provider);
+          const cred = GoogleAuthProvider.credentialFromResult(result);
+          idToken = cred ? cred.idToken : null;
+        } catch (e) {
+          const msg = authMessage(e || {});
+          if (msg) showToast(msg, "error");
+          return;
+        }
+        if (!idToken) { showToast("Could not get a sign-in token. Please try again.", "error"); return; }
       }
-      try {
-        const provider = new GoogleAuthProvider();
-        provider.setCustomParameters({ prompt: 'select_account' });
-        const result = await signInWithPopup(auth, provider);
-        const cred = GoogleAuthProvider.credentialFromResult(result);
-        idToken = cred ? cred.idToken : null;
-      } catch (e) {
-        const msg = authMessage(e || {});
-        if (msg) showToast(msg, "error");
-        return;
-      }
-      if (!idToken) { showToast("Could not get a sign-in token. Please try again.", "error"); return; }
     }
     let url = APP_URL;
     try {
-      if (idToken && new URL(APP_URL).origin !== window.location.origin) {
+      if (cross && idToken) {
         url += "#fl_gid=" + encodeURIComponent(idToken);
+      } else if (cross && emailHint) {
+        url += "#fl_email=" + encodeURIComponent(emailHint);
       }
     } catch (e) { /* abaikan */ }
     window.location.href = url;
@@ -1235,6 +1239,14 @@ const database = getDatabase(app);
   async function finishLogin(user, opts) {
     opts = opts || {};
     const { data, isNew } = await ensureUserRecord(user, opts.nameHint);
+
+    // Trial tamat (dan bukan akaun berbayar): jangan teruskan ke aplikasi
+    if (data.status !== 'paid' && data.trialEnd && Date.now() > data.trialEnd) {
+      try { await signOut(auth); } catch (e) {}
+      try { localStorage.removeItem('forgeLabUser'); } catch (e) {}
+      setAuthError("Your free trial has ended. Please contact us on WhatsApp to upgrade.");
+      return;
+    }
     const userName = data.name || opts.nameHint || user.displayName || (user.email || 'User').split('@')[0];
 
     localStorage.setItem('forgeLabUser', JSON.stringify({
@@ -1244,16 +1256,6 @@ const database = getDatabase(app);
       trialEnd: data.trialEnd || null,
       loggedIn: true
     }));
-
-    // Domain landing != domain aplikasi: sesi e-mel tak boleh dibawa ke aplikasi (hanya token Google boleh).
-    let crossOrigin = false;
-    try { crossOrigin = new URL(APP_URL).origin !== window.location.origin; } catch (e) {}
-    if (crossOrigin && !opts.idToken) {
-      try { await signOut(auth); } catch (e) {}
-      try { localStorage.removeItem('forgeLabUser'); } catch (e) {}
-      setAuthError("Email sign-in can't open the dashboard on a different domain. Please use 'Continue with Google'.");
-      return;
-    }
 
     // Pastikan sesi sudah benar-benar disimpan SEBELUM pindah ke aplikasi
     // (punca biasa "kena login dua kali": halaman bertukar sebelum sesi siap ditulis)
@@ -1430,6 +1432,16 @@ const database = getDatabase(app);
       setLoggedOutUI();
     }
   });
+
+  // ========== DIHANTAR BALIK OLEH FORGELAB (?trial=expired) ==========
+  (function () {
+    if (new URLSearchParams(location.search).get('trial') !== 'expired') return;
+    try { history.replaceState(null, '', location.pathname); } catch (e) {}
+    signOut(auth).catch(() => {}).finally(() => {
+      try { localStorage.removeItem('forgeLabUser'); } catch (e) {}
+      showToast("Your free trial has ended. Please contact us on WhatsApp to upgrade.", "error", 8000);
+    });
+  })();
 
   // ========== TUTUP MODAL: klik di luar kad / tekan Esc ==========
   document.addEventListener('DOMContentLoaded', function() {
